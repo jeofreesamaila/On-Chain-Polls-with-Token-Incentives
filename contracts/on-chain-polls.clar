@@ -40,7 +40,7 @@
 
 (define-map user-votes
   { poll-id: uint, voter: principal }
-  { option-id: uint, stacks-block-height: uint }
+  { option-id: uint, vote-block: uint }
 )
 
 (define-map user-balances
@@ -148,7 +148,7 @@
     
     (map-set user-votes
       { poll-id: poll-id, voter: tx-sender }
-      { option-id: option-id, stacks-block-height: stacks-block-height }
+      { option-id: option-id, vote-block: stacks-block-height }
     )
     
     (map-set poll-options
@@ -246,4 +246,251 @@
       )
     )
   )
+)
+
+
+(define-constant err-invalid-poll (err u202))
+(define-constant err-already-analyzed (err u203))
+
+(define-data-var total-polls-analyzed uint u0)
+(define-data-var total-unique-voters uint u0)
+
+(define-map user-analytics
+  { user: principal }
+  {
+    total-votes: uint,
+    polls-participated: uint,
+    reputation-score: uint,
+    early-voter-count: uint,
+    last-vote-block: uint,
+    streak-count: uint,
+    average-participation-time: uint
+  }
+)
+
+(define-map poll-analytics
+  { poll-id: uint }
+  {
+    participation-rate: uint,
+    average-vote-time: uint,
+    early-voters: uint,
+    late-voters: uint,
+    peak-voting-block: uint,
+    voter-diversity-score: uint,
+    is-analyzed: bool
+  }
+)
+
+(define-map voting-timeline
+  { poll-id: uint, stacks-block-height: uint }
+  { votes-at-block: uint }
+)
+
+(define-map user-poll-timing
+  { user: principal, poll-id: uint }
+  {
+    vote-block: uint,
+    relative-timing: uint,
+    was-early-voter: bool
+  }
+)
+
+(define-map reputation-milestones
+  { user: principal }
+  {
+    bronze-achieved: bool,
+    silver-achieved: bool,
+    gold-achieved: bool,
+    platinum-achieved: bool
+  }
+)
+
+(define-read-only (get-user-analytics (user principal))
+  (map-get? user-analytics { user: user })
+)
+
+(define-read-only (get-poll-analytics (poll-id uint))
+  (map-get? poll-analytics { poll-id: poll-id })
+)
+
+(define-read-only (get-user-reputation (user principal))
+  (default-to u0 (get reputation-score (map-get? user-analytics { user: user })))
+)
+
+(define-read-only (get-reputation-tier (user principal))
+  (let ((reputation (get-user-reputation user)))
+    (if (>= reputation u1000)
+      "Platinum"
+      (if (>= reputation u500)
+        "Gold"
+        (if (>= reputation u200)
+          "Silver"
+          (if (>= reputation u50)
+            "Bronze"
+            "Novice"
+          )
+        )
+      )
+    )
+  )
+)
+
+(define-read-only (get-voting-timeline (poll-id uint) (stacks-stacks-block-height uint))
+  (map-get? voting-timeline { poll-id: poll-id, stacks-block-height: stacks-block-height })
+)
+
+(define-private (max (a uint) (b uint))
+  (if (>= a b) a b)
+)
+
+(define-private (min (a uint) (b uint))
+  (if (<= a b) a b)
+)
+
+(define-read-only (get-platform-stats)
+  (ok {
+    total-polls-analyzed: (var-get total-polls-analyzed),
+    total-unique-voters: (var-get total-unique-voters),
+    average-reputation: u0 ;; On-chain calculation not possible, set to 0 or use off-chain aggregation
+  })
+)
+
+(define-read-only (get-user-milestones (user principal))
+  (map-get? reputation-milestones { user: user })
+)
+
+(define-public (record-vote-analytics (poll-id uint) (voter principal) (vote-block uint) (poll-start-block uint) (poll-end-block uint))
+  (let (
+    (existing-user-data (default-to 
+      { total-votes: u0, polls-participated: u0, reputation-score: u0, early-voter-count: u0, last-vote-block: u0, streak-count: u0, average-participation-time: u0 }
+      (get-user-analytics voter)
+    ))
+    (poll-duration (- poll-end-block poll-start-block))
+    (vote-timing (- vote-block poll-start-block))
+    (relative-timing (/ (* vote-timing u100) poll-duration))
+    (is-early-voter (< relative-timing u25))
+    (reputation-bonus (if is-early-voter u15 u10))
+    (streak-bonus (if (and (> (get last-vote-block existing-user-data) u0) 
+                          (< (- vote-block (get last-vote-block existing-user-data)) u1000)) u5 u0))
+  )
+    (map-set user-analytics
+      { user: voter }
+      {
+        total-votes: (+ (get total-votes existing-user-data) u1),
+        polls-participated: (+ (get polls-participated existing-user-data) u1),
+        reputation-score: (+ (get reputation-score existing-user-data) reputation-bonus streak-bonus),
+        early-voter-count: (+ (get early-voter-count existing-user-data) (if is-early-voter u1 u0)),
+        last-vote-block: vote-block,
+        streak-count: (if (> streak-bonus u0) (+ (get streak-count existing-user-data) u1) u0),
+        average-participation-time: (/ (+ (* (get average-participation-time existing-user-data) (get polls-participated existing-user-data)) relative-timing) (+ (get polls-participated existing-user-data) u1))
+      }
+    )
+    
+    (map-set user-poll-timing
+      { user: voter, poll-id: poll-id }
+      {
+        vote-block: vote-block,
+        relative-timing: relative-timing,
+        was-early-voter: is-early-voter
+      }
+    )
+    
+    (let ((timeline-entry (default-to { votes-at-block: u0 } (get-voting-timeline poll-id vote-block))))
+      (map-set voting-timeline
+        { poll-id: poll-id, stacks-block-height: vote-block }
+        { votes-at-block: (+ (get votes-at-block timeline-entry) u1) }
+      )
+    )
+    
+    (unwrap! (update-reputation-milestones voter) (err u999))
+    (ok true)
+  )
+)
+
+(define-public (analyze-poll-completion (poll-id uint) (total-votes uint) (poll-duration uint) (total-eligible-voters uint))
+  (let (
+    (existing-analytics (get-poll-analytics poll-id))
+    (participation-rate (/ (* total-votes u100) (max total-eligible-voters u1)))
+    (early-voters (fold + (map count-early-voters-for-poll (list poll-id)) u0))
+    (late-voters (- total-votes early-voters))
+  )
+    (asserts! (is-none existing-analytics) err-already-analyzed)
+    
+    (map-set poll-analytics
+      { poll-id: poll-id }
+      {
+        participation-rate: participation-rate,
+        average-vote-time: (/ poll-duration u2),
+        early-voters: early-voters,
+        late-voters: late-voters,
+        peak-voting-block: u0,
+        voter-diversity-score: (min participation-rate u100),
+        is-analyzed: true
+      }
+    )
+    
+    (var-set total-polls-analyzed (+ (var-get total-polls-analyzed) u1))
+    (ok true)
+  )
+)
+
+(define-private (count-early-voters-for-poll (poll-id uint))
+  u0
+)
+
+(define-private (update-reputation-milestones (user principal))
+  (let (
+    (user-rep (get-user-reputation user))
+    (existing-milestones (default-to 
+      { bronze-achieved: false, silver-achieved: false, gold-achieved: false, platinum-achieved: false }
+      (get-user-milestones user)
+    ))
+  )
+    (map-set reputation-milestones
+      { user: user }
+      {
+        bronze-achieved: (or (get bronze-achieved existing-milestones) (>= user-rep u50)),
+        silver-achieved: (or (get silver-achieved existing-milestones) (>= user-rep u200)),
+        gold-achieved: (or (get gold-achieved existing-milestones) (>= user-rep u500)),
+        platinum-achieved: (or (get platinum-achieved existing-milestones) (>= user-rep u1000))
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (get-user-voting-pattern (user principal))
+  (let ((user-data (get-user-analytics user)))
+    (match user-data
+      some-data (ok {
+        participation-level: (if (> (get polls-participated some-data) u20) "High" 
+                            (if (> (get polls-participated some-data) u5) "Medium" "Low")),
+        voting-style: (if (> (get early-voter-count some-data) (/ (get polls-participated some-data) u2)) "Early" "Regular"),
+        consistency: (if (> (get streak-count some-data) u5) "Consistent" "Occasional"),
+        reputation-tier: (get-reputation-tier user)
+      })
+      err-not-found
+    )
+  )
+)
+
+(define-public (get-poll-insights (poll-id uint))
+  (let ((analytics (get-poll-analytics poll-id)))
+    (match analytics
+      some-analytics (ok {
+        engagement-level: (if (> (get participation-rate some-analytics) u70) "High"
+                         (if (> (get participation-rate some-analytics) u30) "Medium" "Low")),
+        voting-pattern: (if (> (get early-voters some-analytics) (get late-voters some-analytics)) "Front-loaded" "Distributed"),
+        community-interest: (get voter-diversity-score some-analytics)
+      })
+      err-not-found
+    )
+  )
+)
+
+(define-read-only (get-leaderboard)
+  (ok {
+    message: "Leaderboard functionality requires off-chain aggregation",
+    instruction: "Query user-analytics map for all users and sort by reputation-score"
+  })
 )

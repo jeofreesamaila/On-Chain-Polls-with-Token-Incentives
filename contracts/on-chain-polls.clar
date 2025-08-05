@@ -251,9 +251,13 @@
 
 (define-constant err-invalid-poll (err u202))
 (define-constant err-already-analyzed (err u203))
+(define-constant err-pool-not-found (err u204))
+(define-constant err-insufficient-pool-balance (err u205))
 
 (define-data-var total-polls-analyzed uint u0)
 (define-data-var total-unique-voters uint u0)
+(define-data-var next-pool-id uint u1)
+(define-data-var total-community-contributions uint u0)
 
 (define-map user-analytics
   { user: principal }
@@ -282,7 +286,7 @@
 )
 
 (define-map voting-timeline
-  { poll-id: uint, stacks-block-height: uint }
+  { poll-id: uint, block-height: uint }
   { votes-at-block: uint }
 )
 
@@ -302,6 +306,28 @@
     silver-achieved: bool,
     gold-achieved: bool,
     platinum-achieved: bool
+  }
+)
+
+(define-map community-pools
+  { pool-id: uint }
+  {
+    name: (string-ascii 50),
+    description: (string-ascii 200),
+    total-balance: uint,
+    contributors-count: uint,
+    multiplier-bonus: uint,
+    is-active: bool,
+    created-block: uint
+  }
+)
+
+(define-map user-pool-contributions
+  { user: principal, pool-id: uint }
+  {
+    amount-contributed: uint,
+    reputation-earned: uint,
+    contribution-block: uint
   }
 )
 
@@ -335,8 +361,8 @@
   )
 )
 
-(define-read-only (get-voting-timeline (poll-id uint) (stacks-stacks-block-height uint))
-  (map-get? voting-timeline { poll-id: poll-id, stacks-block-height: stacks-block-height })
+(define-read-only (get-voting-timeline (poll-id uint) (target-block-height uint))
+  (map-get? voting-timeline { poll-id: poll-id, block-height: target-block-height })
 )
 
 (define-private (max (a uint) (b uint))
@@ -357,6 +383,22 @@
 
 (define-read-only (get-user-milestones (user principal))
   (map-get? reputation-milestones { user: user })
+)
+
+(define-read-only (get-community-pool (pool-id uint))
+  (map-get? community-pools { pool-id: pool-id })
+)
+
+(define-read-only (get-user-pool-contribution (user principal) (pool-id uint))
+  (map-get? user-pool-contributions { user: user, pool-id: pool-id })
+)
+
+(define-read-only (get-next-pool-id)
+  (var-get next-pool-id)
+)
+
+(define-read-only (get-total-community-contributions)
+  (var-get total-community-contributions)
 )
 
 (define-public (record-vote-analytics (poll-id uint) (voter principal) (vote-block uint) (poll-start-block uint) (poll-end-block uint))
@@ -397,7 +439,7 @@
     
     (let ((timeline-entry (default-to { votes-at-block: u0 } (get-voting-timeline poll-id vote-block))))
       (map-set voting-timeline
-        { poll-id: poll-id, stacks-block-height: vote-block }
+        { poll-id: poll-id, block-height: vote-block }
         { votes-at-block: (+ (get votes-at-block timeline-entry) u1) }
       )
     )
@@ -493,4 +535,163 @@
     message: "Leaderboard functionality requires off-chain aggregation",
     instruction: "Query user-analytics map for all users and sort by reputation-score"
   })
+)
+
+(define-public (create-community-pool (name (string-ascii 50)) (description (string-ascii 200)) (multiplier-bonus uint))
+  (let (
+    (pool-id (var-get next-pool-id))
+  )
+    (asserts! (> multiplier-bonus u0) err-invalid-option)
+    (asserts! (<= multiplier-bonus u50) err-invalid-option)
+    
+    (map-set community-pools
+      { pool-id: pool-id }
+      {
+        name: name,
+        description: description,
+        total-balance: u0,
+        contributors-count: u0,
+        multiplier-bonus: multiplier-bonus,
+        is-active: true,
+        created-block: stacks-block-height
+      }
+    )
+    
+    (var-set next-pool-id (+ pool-id u1))
+    (ok pool-id)
+  )
+)
+
+(define-public (contribute-to-pool (pool-id uint) (amount uint))
+  (let (
+    (pool-data (unwrap! (get-community-pool pool-id) err-pool-not-found))
+    (existing-contribution (default-to 
+      { amount-contributed: u0, reputation-earned: u0, contribution-block: u0 }
+      (get-user-pool-contribution tx-sender pool-id)
+    ))
+    (reputation-bonus (/ amount u5))
+  )
+    (asserts! (get is-active pool-data) err-invalid-option)
+    (asserts! (> amount u0) err-insufficient-balance)
+    
+    (try! (ft-transfer? poll-token amount tx-sender (as-contract tx-sender)))
+    
+    (map-set community-pools
+      { pool-id: pool-id }
+      {
+        name: (get name pool-data),
+        description: (get description pool-data),
+        total-balance: (+ (get total-balance pool-data) amount),
+        contributors-count: (if (is-eq (get amount-contributed existing-contribution) u0) 
+                            (+ (get contributors-count pool-data) u1) 
+                            (get contributors-count pool-data)),
+        multiplier-bonus: (get multiplier-bonus pool-data),
+        is-active: (get is-active pool-data),
+        created-block: (get created-block pool-data)
+      }
+    )
+    
+    (map-set user-pool-contributions
+      { user: tx-sender, pool-id: pool-id }
+      {
+        amount-contributed: (+ (get amount-contributed existing-contribution) amount),
+        reputation-earned: (+ (get reputation-earned existing-contribution) reputation-bonus),
+        contribution-block: stacks-block-height
+      }
+    )
+    
+    (let ((existing-user-data (default-to 
+      { total-votes: u0, polls-participated: u0, reputation-score: u0, early-voter-count: u0, last-vote-block: u0, streak-count: u0, average-participation-time: u0 }
+      (get-user-analytics tx-sender)
+    )))
+      (map-set user-analytics
+        { user: tx-sender }
+        {
+          total-votes: (get total-votes existing-user-data),
+          polls-participated: (get polls-participated existing-user-data),
+          reputation-score: (+ (get reputation-score existing-user-data) reputation-bonus),
+          early-voter-count: (get early-voter-count existing-user-data),
+          last-vote-block: (get last-vote-block existing-user-data),
+          streak-count: (get streak-count existing-user-data),
+          average-participation-time: (get average-participation-time existing-user-data)
+        }
+      )
+    )
+    
+    (var-set total-community-contributions (+ (var-get total-community-contributions) amount))
+    (ok true)
+  )
+)
+
+(define-public (claim-enhanced-voting-reward (poll-id uint) (pool-id uint))
+  (let (
+    (pool-data (unwrap! (get-community-pool pool-id) err-pool-not-found))
+    (user-vote (unwrap! (get-user-vote poll-id tx-sender) err-not-found))
+    (user-contribution (unwrap! (get-user-pool-contribution tx-sender pool-id) err-not-found))
+    (base-reward (var-get token-reward-per-vote))
+    (multiplier (get multiplier-bonus pool-data))
+    (enhanced-reward (/ (* base-reward multiplier) u10))
+    (total-reward (+ base-reward enhanced-reward))
+  )
+    (asserts! (get is-active pool-data) err-invalid-option)
+    (asserts! (>= (get total-balance pool-data) enhanced-reward) err-insufficient-pool-balance)
+    (asserts! (> (get amount-contributed user-contribution) u0) err-not-found)
+    
+    (try! (as-contract (ft-transfer? poll-token enhanced-reward tx-sender tx-sender)))
+    
+    (map-set community-pools
+      { pool-id: pool-id }
+      {
+        name: (get name pool-data),
+        description: (get description pool-data),
+        total-balance: (- (get total-balance pool-data) enhanced-reward),
+        contributors-count: (get contributors-count pool-data),
+        multiplier-bonus: (get multiplier-bonus pool-data),
+        is-active: (get is-active pool-data),
+        created-block: (get created-block pool-data)
+      }
+    )
+    
+    (ok total-reward)
+  )
+)
+
+(define-public (toggle-pool-status (pool-id uint))
+  (let (
+    (pool-data (unwrap! (get-community-pool pool-id) err-pool-not-found))
+  )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    
+    (map-set community-pools
+      { pool-id: pool-id }
+      {
+        name: (get name pool-data),
+        description: (get description pool-data),
+        total-balance: (get total-balance pool-data),
+        contributors-count: (get contributors-count pool-data),
+        multiplier-bonus: (get multiplier-bonus pool-data),
+        is-active: (not (get is-active pool-data)),
+        created-block: (get created-block pool-data)
+      }
+    )
+    
+    (ok (not (get is-active pool-data)))
+  )
+)
+
+(define-read-only (get-enhanced-reward-preview (poll-id uint) (pool-id uint))
+  (let (
+    (pool-data (unwrap! (get-community-pool pool-id) err-pool-not-found))
+    (base-reward (var-get token-reward-per-vote))
+    (multiplier (get multiplier-bonus pool-data))
+    (enhanced-reward (/ (* base-reward multiplier) u10))
+  )
+    (ok {
+      base-reward: base-reward,
+      enhanced-reward: enhanced-reward,
+      total-reward: (+ base-reward enhanced-reward),
+      pool-balance: (get total-balance pool-data),
+      multiplier: multiplier
+    })
+  )
 )

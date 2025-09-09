@@ -21,7 +21,9 @@
     end-block: uint,
     total-votes: uint,
     reward-pool: uint,
-    is-finalized: bool
+    is-finalized: bool,
+    weighted-voting-enabled: bool,
+    total-voting-power: uint
   }
 )
 
@@ -29,7 +31,8 @@
   { poll-id: uint, option-id: uint }
   {
     text: (string-ascii 200),
-    vote-count: uint
+    vote-count: uint,
+    weighted-vote-count: uint
   }
 )
 
@@ -40,7 +43,12 @@
 
 (define-map user-votes
   { poll-id: uint, voter: principal }
-  { option-id: uint, vote-block: uint }
+  { option-id: uint, vote-block: uint, voting-power: uint }
+)
+
+(define-map weighted-voter-snapshots
+  { poll-id: uint, voter: principal }
+  { token-balance-at-vote: uint, computed-voting-power: uint }
 )
 
 (define-map user-balances
@@ -88,7 +96,7 @@
   )
 )
 
-(define-public (create-poll (title (string-ascii 100)) (description (string-ascii 500)) (duration-blocks uint) (option1 (string-ascii 200)) (option2 (string-ascii 200)) (option3 (optional (string-ascii 200))) (option4 (optional (string-ascii 200))))
+(define-public (create-weighted-poll (title (string-ascii 100)) (description (string-ascii 500)) (duration-blocks uint) (option1 (string-ascii 200)) (option2 (string-ascii 200)) (option3 (optional (string-ascii 200))) (option4 (optional (string-ascii 200))) (enable-weighted-voting bool))
   (let (
     (poll-id (var-get next-poll-id))
     (end-block (+ stacks-block-height duration-blocks))
@@ -102,28 +110,30 @@
         end-block: end-block,
         total-votes: u0,
         reward-pool: u0,
-        is-finalized: false
+        is-finalized: false,
+        weighted-voting-enabled: enable-weighted-voting,
+        total-voting-power: u0
       }
     )
     (map-set poll-options
       { poll-id: poll-id, option-id: u1 }
-      { text: option1, vote-count: u0 }
+      { text: option1, vote-count: u0, weighted-vote-count: u0 }
     )
     (map-set poll-options
       { poll-id: poll-id, option-id: u2 }
-      { text: option2, vote-count: u0 }
+      { text: option2, vote-count: u0, weighted-vote-count: u0 }
     )
     (match option3
       some-option3 (map-set poll-options
         { poll-id: poll-id, option-id: u3 }
-        { text: some-option3, vote-count: u0 }
+        { text: some-option3, vote-count: u0, weighted-vote-count: u0 }
       )
       true
     )
     (match option4
       some-option4 (map-set poll-options
         { poll-id: poll-id, option-id: u4 }
-        { text: some-option4, vote-count: u0 }
+        { text: some-option4, vote-count: u0, weighted-vote-count: u0 }
       )
       true
     )
@@ -148,14 +158,15 @@
     
     (map-set user-votes
       { poll-id: poll-id, voter: tx-sender }
-      { option-id: option-id, vote-block: stacks-block-height }
+      { option-id: option-id, vote-block: stacks-block-height, voting-power: u1 }
     )
     
     (map-set poll-options
       { poll-id: poll-id, option-id: option-id }
       {
         text: (get text option-data),
-        vote-count: (+ (get vote-count option-data) u1)
+        vote-count: (+ (get vote-count option-data) u1),
+        weighted-vote-count: (+ (get weighted-vote-count option-data) u1)
       }
     )
     
@@ -168,13 +179,69 @@
         end-block: (get end-block poll-data),
         total-votes: (+ (get total-votes poll-data) u1),
         reward-pool: (+ (get reward-pool poll-data) reward-amount),
-        is-finalized: (get is-finalized poll-data)
+        is-finalized: (get is-finalized poll-data),
+        weighted-voting-enabled: (get weighted-voting-enabled poll-data),
+        total-voting-power: (+ (get total-voting-power poll-data) u1)
       }
     )
     
     (try! (ft-mint? poll-token reward-amount tx-sender))
     
     (ok true)
+  )
+)
+
+(define-public (weighted-vote (poll-id uint) (option-id uint))
+  (let (
+    (poll-data (unwrap! (get-poll poll-id) err-not-found))
+    (option-data (unwrap! (get-poll-option poll-id option-id) err-invalid-option))
+    (existing-vote (get-user-vote poll-id tx-sender))
+    (reward-amount (var-get token-reward-per-vote))
+    (voter-token-balance (ft-get-balance poll-token tx-sender))
+    (voting-power (calculate-voting-power voter-token-balance))
+  )
+    (asserts! (get weighted-voting-enabled poll-data) err-weighted-voting-disabled)
+    (asserts! (< stacks-block-height (get end-block poll-data)) err-poll-ended)
+    (asserts! (is-none existing-vote) err-already-voted)
+    (asserts! (> voting-power u0) err-insufficient-voting-power)
+    
+    (map-set user-votes
+      { poll-id: poll-id, voter: tx-sender }
+      { option-id: option-id, vote-block: stacks-block-height, voting-power: voting-power }
+    )
+    
+    (map-set weighted-voter-snapshots
+      { poll-id: poll-id, voter: tx-sender }
+      { token-balance-at-vote: voter-token-balance, computed-voting-power: voting-power }
+    )
+    
+    (map-set poll-options
+      { poll-id: poll-id, option-id: option-id }
+      {
+        text: (get text option-data),
+        vote-count: (+ (get vote-count option-data) u1),
+        weighted-vote-count: (+ (get weighted-vote-count option-data) voting-power)
+      }
+    )
+    
+    (map-set polls
+      { poll-id: poll-id }
+      {
+        title: (get title poll-data),
+        description: (get description poll-data),
+        creator: (get creator poll-data),
+        end-block: (get end-block poll-data),
+        total-votes: (+ (get total-votes poll-data) u1),
+        reward-pool: (+ (get reward-pool poll-data) reward-amount),
+        is-finalized: (get is-finalized poll-data),
+        weighted-voting-enabled: (get weighted-voting-enabled poll-data),
+        total-voting-power: (+ (get total-voting-power poll-data) voting-power)
+      }
+    )
+    
+    (try! (ft-mint? poll-token reward-amount tx-sender))
+    
+    (ok voting-power)
   )
 )
 
@@ -194,7 +261,9 @@
         end-block: (get end-block poll-data),
         total-votes: (get total-votes poll-data),
         reward-pool: (get reward-pool poll-data),
-        is-finalized: true
+        is-finalized: true,
+        weighted-voting-enabled: (get weighted-voting-enabled poll-data),
+        total-voting-power: (get total-voting-power poll-data)
       }
     )
     
@@ -253,6 +322,8 @@
 (define-constant err-already-analyzed (err u203))
 (define-constant err-pool-not-found (err u204))
 (define-constant err-insufficient-pool-balance (err u205))
+(define-constant err-insufficient-voting-power (err u206))
+(define-constant err-weighted-voting-disabled (err u207))
 
 (define-data-var total-polls-analyzed uint u0)
 (define-data-var total-unique-voters uint u0)
@@ -399,6 +470,20 @@
 
 (define-read-only (get-total-community-contributions)
   (var-get total-community-contributions)
+)
+
+(define-read-only (get-weighted-voter-snapshot (poll-id uint) (voter principal))
+  (map-get? weighted-voter-snapshots { poll-id: poll-id, voter: voter })
+)
+
+(define-private (calculate-voting-power (token-balance uint))
+  (if (< token-balance u100)
+    u1
+    (if (< token-balance u1000)
+      (/ token-balance u10)
+      (+ u100 (/ (- token-balance u1000) u50))
+    )
+  )
 )
 
 (define-public (record-vote-analytics (poll-id uint) (voter principal) (vote-block uint) (poll-start-block uint) (poll-end-block uint))
@@ -692,6 +777,56 @@
       total-reward: (+ base-reward enhanced-reward),
       pool-balance: (get total-balance pool-data),
       multiplier: multiplier
+    })
+  )
+)
+
+(define-read-only (get-weighted-poll-results (poll-id uint))
+  (let ((poll-data (unwrap! (get-poll poll-id) (err err-not-found))))
+    (ok {
+      poll: poll-data,
+      option-1: (get-poll-option poll-id u1),
+      option-2: (get-poll-option poll-id u2),
+      option-3: (get-poll-option poll-id u3),
+      option-4: (get-poll-option poll-id u4),
+      total-voting-power: (get total-voting-power poll-data),
+      weighted-voting-enabled: (get weighted-voting-enabled poll-data)
+    })
+  )
+)
+
+(define-read-only (get-weighted-winning-option (poll-id uint))
+  (let (
+    (poll-data (unwrap! (get-poll poll-id) err-not-found))
+    (option1 (default-to { text: "", vote-count: u0, weighted-vote-count: u0 } (get-poll-option poll-id u1)))
+    (option2 (default-to { text: "", vote-count: u0, weighted-vote-count: u0 } (get-poll-option poll-id u2)))
+    (option3 (default-to { text: "", vote-count: u0, weighted-vote-count: u0 } (get-poll-option poll-id u3)))
+    (option4 (default-to { text: "", vote-count: u0, weighted-vote-count: u0 } (get-poll-option poll-id u4)))
+  )
+    (asserts! (get weighted-voting-enabled poll-data) err-weighted-voting-disabled)
+    (if (and (>= (get weighted-vote-count option1) (get weighted-vote-count option2))
+             (>= (get weighted-vote-count option1) (get weighted-vote-count option3))
+             (>= (get weighted-vote-count option1) (get weighted-vote-count option4)))
+      (ok { option-id: u1, text: (get text option1), weighted-vote-count: (get weighted-vote-count option1) })
+      (if (and (>= (get weighted-vote-count option2) (get weighted-vote-count option3))
+               (>= (get weighted-vote-count option2) (get weighted-vote-count option4)))
+        (ok { option-id: u2, text: (get text option2), weighted-vote-count: (get weighted-vote-count option2) })
+        (if (>= (get weighted-vote-count option3) (get weighted-vote-count option4))
+          (ok { option-id: u3, text: (get text option3), weighted-vote-count: (get weighted-vote-count option3) })
+          (ok { option-id: u4, text: (get text option4), weighted-vote-count: (get weighted-vote-count option4) })
+        )
+      )
+    )
+  )
+)
+
+(define-read-only (get-voting-power-preview (user principal))
+  (let ((token-balance (ft-get-balance poll-token user)))
+    (ok {
+      current-balance: token-balance,
+      voting-power: (calculate-voting-power token-balance),
+      power-tier: (if (< token-balance u100) "Novice" 
+                   (if (< token-balance u1000) "Regular" "Power Voter"))
     })
   )
 )

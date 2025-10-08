@@ -324,6 +324,9 @@
 (define-constant err-insufficient-pool-balance (err u205))
 (define-constant err-insufficient-voting-power (err u206))
 (define-constant err-weighted-voting-disabled (err u207))
+(define-constant err-cannot-delegate-to-self (err u208))
+(define-constant err-delegation-cycle-detected (err u209))
+(define-constant err-no-delegation-found (err u210))
 
 (define-data-var total-polls-analyzed uint u0)
 (define-data-var total-unique-voters uint u0)
@@ -402,6 +405,20 @@
   }
 )
 
+(define-map delegations
+  { delegator: principal }
+  {
+    delegate: principal,
+    delegation-block: uint,
+    is-active: bool
+  }
+)
+
+(define-map delegation-received
+  { delegate: principal }
+  { total-delegators: uint, total-delegated-power: uint }
+)
+
 (define-read-only (get-user-analytics (user principal))
   (map-get? user-analytics { user: user })
 )
@@ -474,6 +491,25 @@
 
 (define-read-only (get-weighted-voter-snapshot (poll-id uint) (voter principal))
   (map-get? weighted-voter-snapshots { poll-id: poll-id, voter: voter })
+)
+
+(define-read-only (get-delegation (delegator principal))
+  (map-get? delegations { delegator: delegator })
+)
+
+(define-read-only (get-delegation-received (delegate principal))
+  (map-get? delegation-received { delegate: delegate })
+)
+
+(define-read-only (get-active-delegate (user principal))
+  (let ((delegation-data (get-delegation user)))
+    (match delegation-data
+      some-delegation (if (get is-active some-delegation)
+                        (some (get delegate some-delegation))
+                        none)
+      none
+    )
+  )
 )
 
 (define-private (calculate-voting-power (token-balance uint))
@@ -827,6 +863,184 @@
       voting-power: (calculate-voting-power token-balance),
       power-tier: (if (< token-balance u100) "Novice" 
                    (if (< token-balance u1000) "Regular" "Power Voter"))
+    })
+  )
+)
+
+(define-read-only (has-active-delegation-to (potential-delegator principal) (potential-delegate principal))
+  (let ((delegation-info (get-delegation potential-delegate)))
+    (match delegation-info
+      some-delegation (and (get is-active some-delegation)
+                          (is-eq (get delegate some-delegation) potential-delegator))
+      false
+    )
+  )
+)
+
+(define-public (delegate-voting-power (delegate principal))
+  (let (
+    (delegator-balance (ft-get-balance poll-token tx-sender))
+    (delegator-voting-power (calculate-voting-power delegator-balance))
+    (existing-delegation (get-delegation tx-sender))
+    (delegate-received-data (default-to 
+      { total-delegators: u0, total-delegated-power: u0 }
+      (get-delegation-received delegate)
+    ))
+  )
+    (asserts! (not (is-eq tx-sender delegate)) err-cannot-delegate-to-self)
+    (asserts! (not (has-active-delegation-to tx-sender delegate)) err-delegation-cycle-detected)
+    
+    (match existing-delegation
+      some-existing (if (get is-active some-existing)
+                     (let ((old-delegate (get delegate some-existing))
+                           (old-delegate-data (unwrap! (get-delegation-received old-delegate) err-not-found)))
+                       (map-set delegation-received
+                         { delegate: old-delegate }
+                         {
+                           total-delegators: (- (get total-delegators old-delegate-data) u1),
+                           total-delegated-power: (- (get total-delegated-power old-delegate-data) delegator-voting-power)
+                         }
+                       )
+                     )
+                     true)
+      true
+    )
+    
+    (map-set delegations
+      { delegator: tx-sender }
+      {
+        delegate: delegate,
+        delegation-block: stacks-block-height,
+        is-active: true
+      }
+    )
+    
+    (map-set delegation-received
+      { delegate: delegate }
+      {
+        total-delegators: (+ (get total-delegators delegate-received-data) u1),
+        total-delegated-power: (+ (get total-delegated-power delegate-received-data) delegator-voting-power)
+      }
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (revoke-delegation)
+  (let (
+    (delegation-data (unwrap! (get-delegation tx-sender) err-no-delegation-found))
+    (delegate (get delegate delegation-data))
+    (delegator-balance (ft-get-balance poll-token tx-sender))
+    (delegator-voting-power (calculate-voting-power delegator-balance))
+    (delegate-received-data (unwrap! (get-delegation-received delegate) err-not-found))
+  )
+    (asserts! (get is-active delegation-data) err-no-delegation-found)
+    
+    (map-set delegations
+      { delegator: tx-sender }
+      {
+        delegate: delegate,
+        delegation-block: (get delegation-block delegation-data),
+        is-active: false
+      }
+    )
+    
+    (map-set delegation-received
+      { delegate: delegate }
+      {
+        total-delegators: (- (get total-delegators delegate-received-data) u1),
+        total-delegated-power: (- (get total-delegated-power delegate-received-data) delegator-voting-power)
+      }
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (vote-as-delegate (poll-id uint) (option-id uint))
+  (let (
+    (poll-data (unwrap! (get-poll poll-id) err-not-found))
+    (option-data (unwrap! (get-poll-option poll-id option-id) err-invalid-option))
+    (existing-vote (get-user-vote poll-id tx-sender))
+    (reward-amount (var-get token-reward-per-vote))
+    (delegate-balance (ft-get-balance poll-token tx-sender))
+    (delegate-power (calculate-voting-power delegate-balance))
+    (delegation-info (default-to 
+      { total-delegators: u0, total-delegated-power: u0 }
+      (get-delegation-received tx-sender)
+    ))
+    (total-voting-power (+ delegate-power (get total-delegated-power delegation-info)))
+  )
+    (asserts! (get weighted-voting-enabled poll-data) err-weighted-voting-disabled)
+    (asserts! (< stacks-block-height (get end-block poll-data)) err-poll-ended)
+    (asserts! (is-none existing-vote) err-already-voted)
+    (asserts! (> total-voting-power u0) err-insufficient-voting-power)
+    
+    (map-set user-votes
+      { poll-id: poll-id, voter: tx-sender }
+      { option-id: option-id, vote-block: stacks-block-height, voting-power: total-voting-power }
+    )
+    
+    (map-set weighted-voter-snapshots
+      { poll-id: poll-id, voter: tx-sender }
+      { token-balance-at-vote: delegate-balance, computed-voting-power: total-voting-power }
+    )
+    
+    (map-set poll-options
+      { poll-id: poll-id, option-id: option-id }
+      {
+        text: (get text option-data),
+        vote-count: (+ (get vote-count option-data) u1),
+        weighted-vote-count: (+ (get weighted-vote-count option-data) total-voting-power)
+      }
+    )
+    
+    (map-set polls
+      { poll-id: poll-id }
+      {
+        title: (get title poll-data),
+        description: (get description poll-data),
+        creator: (get creator poll-data),
+        end-block: (get end-block poll-data),
+        total-votes: (+ (get total-votes poll-data) u1),
+        reward-pool: (+ (get reward-pool poll-data) reward-amount),
+        is-finalized: (get is-finalized poll-data),
+        weighted-voting-enabled: (get weighted-voting-enabled poll-data),
+        total-voting-power: (+ (get total-voting-power poll-data) total-voting-power)
+      }
+    )
+    
+    (try! (ft-mint? poll-token reward-amount tx-sender))
+    
+    (ok total-voting-power)
+  )
+)
+
+(define-read-only (get-delegation-stats (user principal))
+  (let (
+    (user-balance (ft-get-balance poll-token user))
+    (user-voting-power (calculate-voting-power user-balance))
+    (delegation-out (get-delegation user))
+    (delegation-in (get-delegation-received user))
+  )
+    (ok {
+      personal-voting-power: user-voting-power,
+      delegated-to: (match delegation-out
+                     some-del (if (get is-active some-del)
+                              (some (get delegate some-del))
+                              none)
+                     none),
+      delegations-received: (match delegation-in
+                             some-recv (get total-delegators some-recv)
+                             u0),
+      delegated-power-received: (match delegation-in
+                                 some-recv (get total-delegated-power some-recv)
+                                 u0),
+      total-available-power: (+ user-voting-power 
+                               (match delegation-in
+                                some-recv (get total-delegated-power some-recv)
+                                u0))
     })
   )
 )

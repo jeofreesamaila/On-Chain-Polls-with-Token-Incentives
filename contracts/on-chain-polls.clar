@@ -27,6 +27,75 @@
   }
 )
 
+(define-constant err-quorum-not-set (err u120))
+(define-constant err-quorum-not-met (err u121))
+
+(define-map poll-quorums
+  { poll-id: uint }
+  { threshold: uint, use-voting-power: bool }
+)
+
+(define-read-only (get-quorum (poll-id uint))
+  (map-get? poll-quorums { poll-id: poll-id })
+)
+
+(define-public (set-poll-quorum (poll-id uint) (threshold uint) (use-voting-power bool))
+  (let (
+    (poll-data (unwrap! (get-poll poll-id) err-not-found))
+  )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (map-set poll-quorums
+      { poll-id: poll-id }
+      { threshold: threshold, use-voting-power: use-voting-power }
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-quorum-status (poll-id uint))
+  (let (
+    (poll-data (unwrap! (get-poll poll-id) err-not-found))
+    (q (unwrap! (get-quorum poll-id) err-quorum-not-set))
+    (total (if (get use-voting-power q) (get total-voting-power poll-data) (get total-votes poll-data)))
+    (met (>= total (get threshold q)))
+  )
+    (ok {
+      threshold: (get threshold q),
+      use-voting-power: (get use-voting-power q),
+      total: total,
+      met: met
+    })
+  )
+)
+
+(define-public (finalize-poll-with-quorum (poll-id uint))
+  (let (
+    (poll-data (unwrap! (get-poll poll-id) err-not-found))
+    (q (unwrap! (get-quorum poll-id) err-quorum-not-set))
+    (total (if (get use-voting-power q) (get total-voting-power poll-data) (get total-votes poll-data)))
+    (met (>= total (get threshold q)))
+  )
+    (asserts! (>= stacks-block-height (get end-block poll-data)) err-poll-active)
+    (asserts! (not (get is-finalized poll-data)) err-poll-ended)
+    (asserts! met err-quorum-not-met)
+    (map-set polls
+      { poll-id: poll-id }
+      {
+        title: (get title poll-data),
+        description: (get description poll-data),
+        creator: (get creator poll-data),
+        end-block: (get end-block poll-data),
+        total-votes: (get total-votes poll-data),
+        reward-pool: (get reward-pool poll-data),
+        is-finalized: true,
+        weighted-voting-enabled: (get weighted-voting-enabled poll-data),
+        total-voting-power: (get total-voting-power poll-data)
+      }
+    )
+    (ok true)
+  )
+)
+
 (define-map poll-options
   { poll-id: uint, option-id: uint }
   {
